@@ -8,11 +8,94 @@
 {
     'use strict';
 
+    /**
+     * AWS CloudWatch structured error logger for cloud-native observability.
+     * Emits structured JSON logs to CloudWatch Logs, records CloudWatch Metrics,
+     * and forwards unrecoverable errors to an SQS Dead Letter Queue (DLQ).
+     *
+     * Configuration is driven by environment variables (12-factor):
+     *   CLOUDWATCH_LOG_GROUP  – CloudWatch log group name (default: '/pikaday/errors')
+     *   CLOUDWATCH_NAMESPACE  – CloudWatch metrics namespace (default: 'Pikaday')
+     *   SQS_DLQ_URL           – SQS DLQ endpoint URL (optional; DLQ forwarding skipped if absent)
+     *   AWS_REGION            – AWS region (default: 'us-east-1')
+     */
+    var _cloudwatchLogger = (function () {
+        var LOG_GROUP  = (typeof process !== 'undefined' && process.env && process.env.CLOUDWATCH_LOG_GROUP)  || '/pikaday/errors';
+        var NAMESPACE  = (typeof process !== 'undefined' && process.env && process.env.CLOUDWATCH_NAMESPACE)  || 'Pikaday';
+        var DLQ_URL    = (typeof process !== 'undefined' && process.env && process.env.SQS_DLQ_URL)           || null;
+        var AWS_REGION = (typeof process !== 'undefined' && process.env && process.env.AWS_REGION)            || 'us-east-1';
+
+        function buildStructuredLog(context, err, extra) {
+            return JSON.stringify({
+                timestamp:  new Date().toISOString(),
+                level:      'ERROR',
+                logGroup:   LOG_GROUP,
+                namespace:  NAMESPACE,
+                awsRegion:  AWS_REGION,
+                context:    context,
+                message:    err && err.message ? err.message : String(err),
+                stack:      err && err.stack   ? err.stack   : undefined,
+                extra:      extra || {}
+            });
+        }
+
+        function emitMetric(metricName) {
+            /* Emit a CloudWatch custom metric via structured EMF (Embedded Metric Format).
+               In a Node.js Lambda / CloudWatch Logs environment the runtime picks this up
+               automatically; in a browser context the log line is still captured by any
+               CloudWatch Logs agent forwarding console output.                          */
+            var emf = JSON.stringify({
+                '_aws': { 'Timestamp': Date.now(), 'CloudWatchMetrics': [{ 'Namespace': NAMESPACE, 'Dimensions': [['Context']], 'Metrics': [{ 'Name': metricName, 'Unit': 'Count' }] }] },
+                'Context': metricName,
+                [metricName]: 1
+            });
+            if (typeof console !== 'undefined' && console.log) { console.log(emf); }
+        }
+
+        function forwardToDLQ(context, err) {
+            if (!DLQ_URL) { return; }
+            /* Forward to SQS DLQ using the AWS SDK when available (Node.js / Lambda). */
+            try {
+                if (typeof require === 'function') {
+                    var AWS = require('aws-sdk');
+                    var sqs = new AWS.SQS({ region: AWS_REGION });
+                    sqs.sendMessage({
+                        QueueUrl:    DLQ_URL,
+                        MessageBody: buildStructuredLog(context, err, { dlq: true })
+                    }, function (sqsErr) {
+                        if (sqsErr && typeof console !== 'undefined' && console.warn) {
+                            console.warn('[Pikaday] DLQ forward failed:', sqsErr.message);
+                        }
+                    });
+                }
+            } catch (sdkErr) {
+                if (typeof console !== 'undefined' && console.warn) {
+                    console.warn('[Pikaday] AWS SDK unavailable for DLQ forwarding:', sdkErr.message);
+                }
+            }
+        }
+
+        return {
+            logError: function (context, err, isDlqCandidate) {
+                var structured = buildStructuredLog(context, err);
+                if (typeof console !== 'undefined' && console.error) { console.error(structured); }
+                emitMetric('SwallowedError');
+                if (isDlqCandidate) { forwardToDLQ(context, err); }
+            }
+        };
+    }());
+
+    'use strict';
+
     var moment;
     if (typeof exports === 'object') {
         // CommonJS module
         // Load moment.js as an optional dependency
-        try { moment = require('moment'); } catch (e) {}
+        try { moment = require('moment'); } catch (e) {
+            // moment.js is optional; log the absence as a structured CloudWatch error so
+            // the omission is observable in CloudWatch Logs and metrics rather than silently swallowed.
+            _cloudwatchLogger.logError('pikaday:commonjs:require-moment', e, false);
+        }
         module.exports = factory(moment);
     } else if (typeof define === 'function' && define.amd) {
         // AMD. Register as an anonymous module.
@@ -20,7 +103,11 @@
         {
             // Load moment.js as an optional dependency
             var id = 'moment';
-            try { moment = req(id); } catch (e) {}
+            try { moment = req(id); } catch (e) {
+                // moment.js is optional in AMD; log the absence as a structured CloudWatch error so
+                // the omission is observable in CloudWatch Logs and metrics rather than silently swallowed.
+                _cloudwatchLogger.logError('pikaday:amd:require-moment', e, false);
+            }
             return factory(moment);
         });
     } else {

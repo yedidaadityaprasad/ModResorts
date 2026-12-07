@@ -1,8 +1,6 @@
 package com.acme.modres.db;
 
-import javax.annotation.Resource;
-import javax.ejb.Singleton;
-import javax.ejb.Startup;
+import org.springframework.stereotype.Service;
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -10,13 +8,18 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 
-@Singleton
-@Startup
+/**
+ * Customer information service migrated from EJB 2.x (@Singleton/@Startup)
+ * to Spring Boot @Service component for cloud-native AWS deployment.
+ * EJB container dependencies (javax.ejb.Singleton, javax.ejb.Startup,
+ * javax.annotation.Resource) have been replaced with Spring Boot equivalents.
+ */
+@Service
 public class ModResortsCustomerInformation {
   private static final String SELECT_CUSTOMERS_QUERY = "SELECT INFO FROM CUSTOMER";
 
   // Removing DB connection for ease of demo setup
-  // @Resource(lookup = "jdbc/ModResortsJndi")
+  // DataSource can be injected via Spring @Autowired when needed
   private DataSource dataSource;
 
   public ArrayList<String> getCustomerInformation() {
